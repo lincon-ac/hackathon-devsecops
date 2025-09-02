@@ -1,0 +1,137 @@
+stages:
+  - sast
+  - build
+  - image
+  - image-scan
+  - push
+  - deploy-dev
+  - deploy-prd
+
+# Variáveis
+variables:
+  REGISTRY: "localhost:5000"
+  IMAGE_NAME: "quarkus-getting-started"
+  # Força uso de buildkit
+  DOCKER_BUILDKIT: "1"
+
+# SAST: Semgrep (ou substitua pelo template do GitLab SAST)
+sast:
+  stage: sast
+  tags:
+    - wsl
+    - shell
+  script:
+    - pip install --user semgrep --break-system-packages
+    - export PATH=$PATH:$HOME/.local/bin
+    - echo ">> Rodando Semgrep (SAST)"
+    - cd quarkus-quickstarts/getting-started
+    # executa o scan e gera o relatório no diretório raiz do build
+    - semgrep --config=auto --json --output ../../semgrep-report.json
+  artifacts:
+    when: always
+    reports:
+      sast: semgrep-report.json
+    paths:
+      - semgrep-report.json
+    expire_in: 1 week
+
+# Build do código (maven compile + tests skip)
+build:
+  stage: build
+  image: maven:3.9.2-eclipse-temurin-17
+  script:
+    - echo ">> Build do projeto com Maven"
+    - cd quarkus-quickstarts/getting-started
+    - ./mvnw clean package -Dquarkus.package.type=uber-jar
+  artifacts:
+    paths:
+      - quarkus-quickstarts/getting-started/target/*.jar
+    expire_in: 1 hour
+# Image build
+image-build:
+  stage: image
+  tags:
+    - wsl
+    - shell
+  needs:
+    - build
+  script:
+    - echo ">> Build da imagem Docker usando Dockerfile (Eclipse-Temurin base)"
+    - docker build -t ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} .
+    - docker images | grep quarkus-getting-started || true
+  artifacts:
+    expire_in: 1 hour
+
+# Image scan com Trivy - falha se achar vulnerabilidades acima de severidade definida
+image-scan:
+  stage: image-scan
+  tags:
+    - wsl
+    - shell
+  image: docker:stable
+  services:
+    - docker:dind
+  needs:
+    - image-build
+  variables:
+    TRIVY_SEVERITY: "CRITICAL,HIGH"
+  before_script:
+    - export TRIVY_VERSION=$(wget -qO - "https://api.github.com/repos/aquasecurity/trivy/releases/latest" | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
+    - echo $TRIVY_VERSION
+    - wget --no-verbose https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz -O - | tar -zxvf -
+  script:
+    - echo "Executando Trivy para ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
+    - ./trivy image --timeout 15m --exit-code 1 --severity $TRIVY_SEVERITY ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} || (echo "Vulnerabilidades encontradas acima do limiar" && exit 1)
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 1 week
+  allow_failure: false
+
+# Push para registry local
+push:
+  stage: push
+  tags:
+    - wsl
+    - shell
+  needs:
+    - image-scan
+  script:
+    - echo ">> Empurrando imagem para registry local (${REGISTRY})"
+    - docker tag ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} $REGISTRY/${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}
+    - docker push $REGISTRY/${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}
+    # Marcar tag latest
+    - docker tag ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} ${IMAGE_NAME}:latest || true
+    - docker push $REGISTRY/${IMAGE_NAME}:latest || true
+
+# Deploy para DES (apenas branch de feature / merge request ou pipeline padrão)
+deploy-dev:
+  stage: deploy-dev
+  tags:
+    - wsl
+    - shell
+  needs:
+    - push
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "development"'
+  script:
+    - echo ">> Deploy para DES"
+    - bash scripts/deploy-dev.sh ${CI_COMMIT_SHORT_SHA}
+  when: on_success
+
+# Deploy para PRD (ex.: manual/trigger a partir de main)
+deploy-prd:
+  stage: deploy-prd
+  tags:
+    - wsl
+    - shell
+  needs:
+    - push
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+    - when: never
+  script:
+    - echo ">> Deploy para PRD (manual)"
+    - bash scripts/deploy-prd.sh ${CI_COMMIT_SHORT_SHA}
+  when: manual

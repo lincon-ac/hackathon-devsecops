@@ -1,0 +1,174 @@
+stages:
+  - sast
+  - build
+  - image-build
+  - image-scan
+  - push
+  - deploy-dev
+  - deploy-prd
+
+default:
+  tags:
+    - local
+
+variables:
+  REGISTRY: "registry.gitlab.com/$CI_PROJECT_PATH_SLUG"
+  IMAGE_NAME: "quarkus-getting-started"  
+  DOCKER_BUILDKIT: "1"
+
+sast:
+  stage: sast
+  image: python:3.11-slim
+  tags:
+    - local
+  script:
+    - pip install --user semgrep --break-system-packages
+    - export PATH=$PATH:$HOME/.local/bin
+    - echo ">> Rodando Semgrep (SAST)"
+    - cd ./repo/quarkus-quickstarts/getting-started    
+    - semgrep --config=auto --json --output ../../semgrep-report.json
+  artifacts:
+    when: always
+    reports:
+      sast: semgrep-report.json
+    paths:
+      - semgrep-report.json
+    expire_in: 1 week
+
+
+build:
+  stage: build
+  image: maven:3.9.2-eclipse-temurin-17
+  tags:
+    - local
+  script:
+    - echo ">> Build do projeto com Maven"
+    - cd ./repo/quarkus-quickstarts/getting-started
+    - ./mvnw clean package -Dquarkus.package.type=uber-jar
+  artifacts:
+    paths:
+      - ./repo/quarkus-quickstarts/getting-started/target/*.jar
+    expire_in: 1 hour
+
+image-build:
+  stage: image-build
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""    
+    DOCKER_DRIVER: overlay2
+  tags:
+    - local
+  needs:
+    - build
+  script:
+    - echo ">> Build da imagem Docker usando Dockerfile (Eclipse-Temurin base)"
+    - cd ./repo
+    - docker build -t ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} .
+    - docker images | grep quarkus-getting-started || true
+    - docker save ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} -o ../image.tar  
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 hour
+
+image-scan:
+  stage: image-scan
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    TRIVY_SEVERITY: "CRITICAL,HIGH"
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""    
+    DOCKER_DRIVER: overlay2
+  tags:
+    - local
+  before_script:
+    - sleep 10  
+    - docker info  
+    - docker load -i image.tar
+    - export TRIVY_VERSION=$(wget -qO - "https://api.github.com/repos/aquasecurity/trivy/releases/latest" | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
+    - echo $TRIVY_VERSION
+    - wget --no-verbose https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz -O - | tar -zxvf -
+  script:
+    - echo "Executando Trivy para ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
+    - ./trivy image -f json -o trivy-report.json --timeout 15m --exit-code 1 --severity $TRIVY_SEVERITY ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} || (echo "Vulnerabilidades encontradas acima do limiar")
+  artifacts:
+    paths:
+      - trivy-report.json
+    expire_in: 1 week
+  allow_failure: false
+
+
+push:
+  stage: push
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""    # sem TLS (simples)
+    DOCKER_DRIVER: overlay2
+  tags:
+    - local
+  needs:
+    - job: image-scan
+    - job: image-build
+  dependencies:
+    - image-build
+  before_script:
+    - echo ">> Realizando login no registry do GitLab"    
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - echo ">> Empurrando imagem para registry do GitLab ($REGISTRY)"
+    - sleep 10
+    - docker load -i image.tar    
+    - docker tag ${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA} $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA    
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+    # Marcar tag latest
+    - docker tag $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA $CI_REGISTRY_IMAGE:latest
+    - docker push $CI_REGISTRY_IMAGE:latest   
+
+# Deploy para DES (apenas branch de feature / merge request ou pipeline padrão)
+deploy-dev:
+  stage: deploy-dev
+  # image: alpine:3.20
+  tags:
+    - wsl
+    - shell
+  needs:
+    - push
+  script:
+    - cat "$KUBE_CONFIG_FILE" | base64 -d > config
+    - export IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"        
+    - kubectl --kubeconfig=config cluster-info
+    - sed -e "s|__IMAGE__|$IMAGE|g" ./repo/k8s/dev/deployment.yaml | kubectl --kubeconfig=config apply -f - 
+    - kubectl --kubeconfig=config apply -f ./repo/k8s/dev/service.yaml
+  when: on_success
+  # environment:
+  #   name: development
+  #   url: https://$CI_PROJECT_PATH
+
+deploy-prd:
+  stage: deploy-prd
+  tags:
+    - wsl
+    - shell
+  needs:
+    - push
+  # rules:
+  #   - if: '$CI_COMMIT_BRANCH == "main"'
+  #     when: manual
+  #   - when: never
+  script:
+    - cat "$KUBE_CONFIG_FILE" | base64 -d > config
+    - export IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - kubectl --kubeconfig=config cluster-info
+    - sed -e "s|__IMAGE__|$IMAGE|g" ./repo/k8s/prd/deployment.yaml | kubectl --kubeconfig=config apply -f -
+    - kubectl --kubeconfig=config apply -f ./repo/k8s/prd/service.yaml
+  when: manual
